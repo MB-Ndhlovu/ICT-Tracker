@@ -1,0 +1,8 @@
+export default defineConfig({
+  site: '/ict-tracker',
+  runtime: 'bun',
+  entrypoint: 'index.tsx',
+  queue: {
+    handler: './api/**/*.ts',
+  },
+});

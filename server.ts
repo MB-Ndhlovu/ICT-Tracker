@@ -1,132 +1,87 @@
-import { serveStatic } from "hono/bun";
-import type { ViteDevServer } from "vite";
-import { createServer as createViteServer } from "vite";
-import config from "./zosite.json";
 import { Hono } from "hono";
+import { serveStatic } from "hono/bun";
 
-// AI agents: read README.md for navigation and contribution guidance.
-type Mode = "development" | "production";
 const app = new Hono();
 
-const mode: Mode =
-  process.env.NODE_ENV === "production" ? "production" : "development";
+app.get("/api/health", (c) => c.json({ status: "ok", ts: Date.now() }));
 
-/**
- * Add any API routes here.
- */
-app.get("/api/hello-zo", (c) => c.json({ msg: "Hello from Zo" }));
+app.get("/api/trades", async (c) => {
+  const db = await (await import("./db")).getDb();
+  const trades = db.select("SELECT * FROM trades ORDER BY opened DESC").all();
+  return c.json({ trades });
+});
+
+app.post("/api/trades", async (c) => {
+  const db = await (await import("./db")).getDb();
+  const body = await c.req.json();
+  const {
+    symbol, direction, status, lots, pnl,
+    opened, closed, sl, tp, atr_multiplier,
+    ob_zone, fvg_detected, killzone, session,
+    notes
+  } = body;
+  db.prepare(`
+    INSERT INTO trades (symbol,direction,status,lots,pnl,opened,closed,sl,tp,atr_multiplier,ob_zone,fvg_detected,killzone,session,notes)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  `).run(symbol,direction,status,lots,pnl,opened,closed,sl,tp,atr_multiplier,ob_zone?1:0,fvg_detected?1:0,killzone,session,notes||"");
+  return c.json({ ok: true }, 201);
+});
+
+app.patch("/api/trades/:id", async (c) => {
+  const db = await (await import("./db")).getDb();
+  const id = c.req.param("id");
+  const body = await c.req.json();
+  const { status, pnl, closed } = body;
+  db.prepare(`UPDATE trades SET status=?,pnl=?,closed=? WHERE id=?`).run(status,pnl,closed,id);
+  return c.json({ ok: true });
+});
+
+app.delete("/api/trades/:id", async (c) => {
+  const db = await (await import("./db")).getDb();
+  db.prepare("DELETE FROM trades WHERE id=?").run(c.req.param("id"));
+  return c.json({ ok: true });
+});
+
+app.get("/api/stats", async (c) => {
+  const db = await (await import("./db")).getDb();
+  const total = (db.select("SELECT COUNT(*) as c FROM trades").get() as any).c;
+  const wins = (db.select("SELECT COUNT(*) as c FROM trades WHERE status='closed' AND pnl>0").get() as any).c;
+  const losses = (db.select("SELECT COUNT(*) as c FROM trades WHERE status='closed' AND pnl<=0").get() as any).c;
+  const totalPnl = (db.select("SELECT COALESCE(SUM(pnl),0) as v FROM trades").get() as any).v;
+  const openPnl = (db.select("SELECT COALESCE(SUM(pnl),0) as v FROM trades WHERE status='open'").get() as any).v;
+  const closedPnl = (db.select("SELECT COALESCE(SUM(pnl),0) as v FROM trades WHERE status='closed'").get() as any).v;
+  const maxDrawdown = (db.select("SELECT MAX(dd) as v FROM equity_snapshots").get() as any)?.v || 0;
+  const symbols = db.select("SELECT symbol, COUNT(*) as c FROM trades GROUP BY symbol ORDER BY c DESC").all();
+  const sessions = db.select("SELECT session, COUNT(*) as c FROM trades GROUP BY session").all();
+  return c.json({ total, wins, losses, totalPnl, openPnl, closedPnl, maxDrawdown, symbols, sessions });
+});
+
+app.get("/api/equity", async (c) => {
+  const db = await (await import("./db")).getDb();
+  const snaps = db.select("SELECT * FROM equity_snapshots ORDER BY ts ASC").all();
+  return c.json({ snaps });
+});
+
+app.post("/api/reset", async (c) => {
+  const db = await (await import("./db")).getDb();
+  db.select("DELETE FROM trades").run();
+  db.select("DELETE FROM equity_snapshots").run();
+  return c.json({ ok: true });
+});
+
+const mode = process.env.NODE_ENV === "production" ? "production" : "development";
 
 if (mode === "production") {
-  configureProduction(app);
-} else {
-  await configureDevelopment(app);
-}
-
-/**
- * Determine port based on mode. In production, use the published_port if available.
- * In development, always use the local_port.
- * Ports are managed by the system and injected via the PORT environment variable.
- */
-const port = process.env.PORT
-  ? parseInt(process.env.PORT, 10)
-  : mode === "production"
-    ? (config.publish?.published_port ?? config.local_port)
-    : config.local_port;
-
-export default { fetch: app.fetch, port, idleTimeout: 255 };
-
-/**
- * Configure routing for production builds.
- *
- * - Streams prebuilt assets from `dist`.
- * - Static files from `public/` are copied to `dist/` by Vite and served at root paths.
- * - Falls back to `index.html` for any other GET so the SPA router can resolve the request.
- */
-function configureProduction(app: Hono) {
   app.use("/assets/*", serveStatic({ root: "./dist" }));
-  app.get("/favicon.ico", (c) => c.redirect("/favicon.svg", 302));
   app.use(async (c, next) => {
     if (c.req.method !== "GET") return next();
-
     const path = c.req.path;
     if (path.startsWith("/api/") || path.startsWith("/assets/")) return next();
-
     const file = Bun.file(`./dist${path}`);
-    if (await file.exists()) {
-      const stat = await file.stat();
-      if (stat && !stat.isDirectory()) {
-        return new Response(file);
-      }
-    }
-
+    if (await file.exists()) { const s = await file.stat(); if (s && !s.isDirectory()) return new Response(file); }
     return serveStatic({ path: "./dist/index.html" })(c, next);
   });
 }
 
-/**
- * Configure routing for development builds.
- *
- * - Boots Vite in middleware mode for transforms.
- * - Static files from `public/` are served at root paths (matching Vite convention).
- * - Mirrors production routing semantics so SPA routes behave consistently.
- */
-async function configureDevelopment(app: Hono): Promise<ViteDevServer> {
-  const vite = await createViteServer({
-    server: { middlewareMode: true, hmr: false, ws: false },
-    appType: "custom",
-  });
-
-  app.use("*", async (c, next) => {
-    if (c.req.path.startsWith("/api/")) return next();
-    if (c.req.path === "/favicon.ico") return c.redirect("/favicon.svg", 302);
-
-    const url = c.req.path;
-    try {
-      if (url === "/" || url === "/index.html") {
-        let template = await Bun.file("./index.html").text();
-        template = await vite.transformIndexHtml(url, template);
-        return c.html(template, {
-          headers: { "Cache-Control": "no-store, must-revalidate" },
-        });
-      }
-
-      const publicFile = Bun.file(`./public${url}`);
-      if (await publicFile.exists()) {
-        const stat = await publicFile.stat();
-        if (stat && !stat.isDirectory()) {
-          return new Response(publicFile, {
-            headers: { "Cache-Control": "no-store, must-revalidate" },
-          });
-        }
-      }
-
-      let result;
-      try {
-        result = await vite.transformRequest(url);
-      } catch {
-        result = null;
-      }
-
-      if (result) {
-        return new Response(result.code, {
-          headers: {
-            "Content-Type": "application/javascript",
-            "Cache-Control": "no-store, must-revalidate",
-          },
-        });
-      }
-
-      let template = await Bun.file("./index.html").text();
-      template = await vite.transformIndexHtml("/", template);
-      return c.html(template, {
-        headers: { "Cache-Control": "no-store, must-revalidate" },
-      });
-    } catch (error) {
-      vite.ssrFixStacktrace(error as Error);
-      console.error(error);
-      return c.text("Internal Server Error", 500);
-    }
-  });
-
-  return vite;
-}
+const port = parseInt(process.env.PORT || "3000", 10);
+export default { fetch: app.fetch, port, idleTimeout: 255 };
